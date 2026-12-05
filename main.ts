@@ -9,7 +9,10 @@
 //     bot can fill (2-slot latency). Wait for the pullback — buy only once the
 //     price has fallen to 75% of its running peak (peak at least 1.5x the create
 //     price), while the curve is still alive (a trade in the last ~60s) and has
-//     real SOL in it (>= 1 SOL).
+//     real SOL in it (>= 1 SOL). Revision: the pullback must be healthy — the
+//     trailing 300-slot net SOL flow stays non-negative, so the longer-term crowd
+//     is still net buying even as the price dips; a pullback on net selling is a
+//     dying coin, not a dip to buy.
 //   * One buy per coin, sized by the strength of the opening buy (0.30 SOL for a
 //     >= 5 SOL opener, 0.05 SOL for a 4-5 SOL opener), capped at 1% of the real
 //     SOL reserve per reply (the protocol cap) and at 0.05 SOL minimum, so every
@@ -44,6 +47,8 @@ const TIER_FB = 5n * SOL;
 const TARGET_MAIN = 30n * SOL / 100n; // 0.30 SOL
 const TARGET_TIER = 5n * SOL / 100n; // 0.05 SOL
 const CHUNK_MIN = 5n * SOL / 100n; // 0.05 SOL
+const NET_FLOW_SLOTS = 300; // trailing window for the healthy-pullback filter
+const NET_FLOW_MIN = 0n; // trailing 300-slot net SOL flow must stay positive
 
 // ---- exits ----
 const TP_NUM = 115n; // +15%
@@ -66,6 +71,7 @@ interface Watch {
   firstBuy: bigint | null;
   lastSlot: number;
   complete: boolean;
+  flow: Array<[number, bigint]>; // (slot, signed SOL lamports) of recent trades
 }
 
 interface Held {
@@ -99,6 +105,7 @@ await runBot({
           firstBuy: null,
           lastSlot: e.slot,
           complete: false,
+          flow: [],
         };
         watches.set(e.mint, w);
         candidates.push(e.mint);
@@ -113,12 +120,16 @@ await runBot({
             firstBuy: null,
             lastSlot: e.slot,
             complete: false,
+            flow: [],
           };
           watches.set(e.mint, w);
         }
         const p = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
         if (p > w.peak) w.peak = p;
         w.lastSlot = e.slot;
+        // trailing net SOL flow (buys +, sells -), pruned to the last 300 slots
+        w.flow.push([e.slot, e.is_buy ? BigInt(e.sol_amount) : -BigInt(e.sol_amount)]);
+        while (w.flow.length > 0 && w.flow[0]![0] < e.slot - NET_FLOW_SLOTS) w.flow.shift();
         if (e.is_buy && w.firstBuy === null) w.firstBuy = BigInt(e.sol_amount);
       } else {
         const w = watches.get(e.mint);
@@ -246,6 +257,10 @@ await runBot({
       if (px * Number(ENTRY_MULT_DEN) < w.createPrice * Number(ENTRY_MULT_NUM)) continue;
       if (w.peak * Number(ENTRY_PEAK_MULT_DEN) < w.createPrice * Number(ENTRY_PEAK_MULT_NUM)) continue;
       if (px * Number(ENTRY_PB_DEN) > w.peak * Number(ENTRY_PB_NUM)) continue;
+      // healthy pullback: trailing 300-slot net SOL flow must stay non-negative
+      let netFlow = 0n;
+      for (const [, v] of w.flow) netFlow += v;
+      if (netFlow < NET_FLOW_MIN) continue;
       if (w.firstBuy === null || w.firstBuy < FIRST_BUY_MIN) continue;
       if (open >= caps.max_open_positions) continue;
       const target = w.firstBuy >= TIER_FB ? TARGET_MAIN : TARGET_TIER;
